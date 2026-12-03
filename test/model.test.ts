@@ -48,3 +48,12 @@ test('readModel reports a file that is not STEP', async () => {
   const out = readModel(occt, new TextEncoder().encode('not a step file'), 'bad.stp', () => undefined);
   expect(out.ok).toBe(false);
 });
+
+test('readModel rejects unsupported STEP length units instead of falling back to mm', async () => {
+  const occt = await startOcct(occtimportjs, []);
+  const step = `#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MICRO.,.METRE.));
+#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('',''));`;
+  const out = readModel(occt, new TextEncoder().encode(step), 'micro.stp', () => undefined);
+  expect(out.ok).toBe(false);
+  if (!out.ok) expect(out.message).toMatch(/MICRO/i);
+});

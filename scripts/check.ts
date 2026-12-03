@@ -7,8 +7,8 @@ function run(name: string, cmd: string[]): void {
   if (r.exitCode !== 0) failures.push(name);
 }
 
-run('type check', ['node_modules/.bin/tsc', '--noEmit']);
-run('dead code', ['node_modules/.bin/knip']);
+run('type check', ['bun', 'node_modules/typescript/bin/tsc', '--noEmit']);
+run('dead code', ['bun', 'node_modules/knip/bin/knip.js']);
 run('tests', ['bun', 'test']);
 run('build', ['bun', 'run', 'build.ts']);
 
