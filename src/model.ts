@@ -43,7 +43,12 @@ function localOrigin(xyz: Float64Array): Vec3 {
 }
 
 export function readModel(reader: OcctReader, buf: Uint8Array, name: string, stage: (text: string) => void): ReadOutcome {
-  const unit = parseStepLengthUnit(new TextDecoder('latin1').decode(buf));
+  let unit: LengthUnit;
+  try {
+    unit = parseStepLengthUnit(new TextDecoder('latin1').decode(buf));
+  } catch (e: unknown) {
+    return { ok: false, message: e instanceof Error ? e.message : String(e) };
+  }
   stage('Reading ' + name);
   const t0 = performance.now();
   const result = reader(buf, unit.occt);

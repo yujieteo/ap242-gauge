@@ -36,14 +36,30 @@ export type LengthUnit = (typeof UNITS)[UnitLabel];
 export type LinearUnitName = LengthUnit['occt'];
 
 const DEFAULT_UNIT: LengthUnit = UNITS.mm;
+const UNIT_METERS: Readonly<Record<UnitLabel, number>> = {
+  mm: 1e-3,
+  cm: 1e-2,
+  m: 1,
+  in: 0.0254,
+  ft: 0.3048,
+};
 
 function unitFromConversionName(name: string): LengthUnit | null {
-  const n = name.toLowerCase();
-  if (n.startsWith('inch')) return UNITS.in;
-  if (n.startsWith('foot') || n === 'feet') return UNITS.ft;
-  if (n.startsWith('milli')) return UNITS.mm;
-  if (n.startsWith('centi')) return UNITS.cm;
-  if (n.startsWith('metre') || n.startsWith('meter')) return UNITS.m;
+  const n = name.trim().toLowerCase();
+  if (n === 'in' || n === 'in.' || n.startsWith('inch')) return UNITS.in;
+  if (n === 'ft' || n === 'ft.' || n.startsWith('foot') || n === 'feet') return UNITS.ft;
+  if (n === 'mm' || n.startsWith('milli')) return UNITS.mm;
+  if (n === 'cm' || n.startsWith('centi')) return UNITS.cm;
+  if (n === 'm' || n.startsWith('metre') || n.startsWith('meter')) return UNITS.m;
+  return null;
+}
+
+function unitFromMeters(meters: number): LengthUnit | null {
+  if (!(meters > 0) || !Number.isFinite(meters)) return null;
+  for (const label of Object.keys(UNIT_METERS) as UnitLabel[]) {
+    const ref = UNIT_METERS[label];
+    if (Math.abs(meters - ref) <= 1e-4 * ref) return UNITS[label];
+  }
   return null;
 }
 
@@ -55,12 +71,38 @@ function unitFromSiPrefix(prefix: string): LengthUnit | null {
   return null;
 }
 
-function unitOfRecord(body: string): LengthUnit | null {
-  if (!/LENGTH_UNIT\s*\(\s*\)/.test(body)) return null;
-  const conv = /CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'/i.exec(body);
-  if (conv) return unitFromConversionName(must(conv[1]));
-  const si = /SI_UNIT\s*\(\s*([^,]*),\s*\.METRE\.\s*\)/i.exec(body);
-  return si ? unitFromSiPrefix(must(si[1])) : null;
+type ParsedUnit =
+  | { readonly ok: true; readonly unit: LengthUnit }
+  | { readonly ok: false; readonly unsupported: string };
+
+type PendingConversion = { readonly id: string; readonly name: string; readonly measureId: string | null };
+
+function stripStepComments(text: string): string {
+  let out = '';
+  let i = 0;
+  let start = 0;
+  const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === "'") {
+      i++;
+      while (i < n) {
+        if (text[i] === "'") {
+          if (text[i + 1] === "'") i += 2;
+          else { i++; break; }
+        } else i++;
+      }
+    } else if (ch === '/' && text[i + 1] === '*') {
+      out += text.slice(start, i) + ' ';
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) return out;
+      i = end + 2;
+      start = i;
+    } else {
+      i++;
+    }
+  }
+  return start === 0 ? text : out + text.slice(start);
 }
 
 function recordsWith(text: string, word: string): string[] {
@@ -75,23 +117,63 @@ function recordsWith(text: string, word: string): string[] {
 }
 
 export function parseStepLengthUnit(text: string): LengthUnit {
-  const byId = new Map<string, LengthUnit>();
-  let firstUnit: LengthUnit | null = null;
-  for (const record of recordsWith(text, 'LENGTH_UNIT')) {
+  const clean = stripStepComments(text);
+  const byId = new Map<string, ParsedUnit>();
+  const pending: PendingConversion[] = [];
+  const order: string[] = [];
+  for (const record of recordsWith(clean, 'LENGTH_UNIT')) {
     const m = /^\s*#(\d+)\s*=([\s\S]*)$/.exec(record);
-    const unit = m ? unitOfRecord(must(m[2])) : null;
-    if (!m || !unit) continue;
-    byId.set(must(m[1]), unit);
-    firstUnit = firstUnit ?? unit;
-  }
-  for (const record of recordsWith(text, 'GLOBAL_UNIT_ASSIGNED_CONTEXT')) {
-    const refs = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]*)\)/.exec(record);
-    for (const ref of refs ? must(refs[1]).split(',') : []) {
-      const unit = byId.get(ref.trim().slice(1));
-      if (unit) return unit;
+    if (!m) continue;
+    const id = must(m[1]), body = must(m[2]);
+    if (!/LENGTH_UNIT\s*\(\s*\)/.test(body)) continue;
+    const conv = /CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'(?:\s*,\s*#(\d+))?/i.exec(body);
+    if (conv) {
+      const name = must(conv[1]);
+      const unit = unitFromConversionName(name);
+      order.push(id);
+      if (unit) byId.set(id, { ok: true, unit });
+      else pending.push({ id, name, measureId: conv[2] ?? null });
+      continue;
+    }
+    const si = /SI_UNIT\s*\(\s*([^,]*),\s*\.METRE\.\s*\)/i.exec(body);
+    if (si) {
+      const prefix = must(si[1]).trim();
+      const unit = unitFromSiPrefix(prefix);
+      order.push(id);
+      byId.set(id, unit ? { ok: true, unit } : { ok: false, unsupported: 'SI length unit ' + prefix + ' .METRE.' });
     }
   }
-  return firstUnit ?? DEFAULT_UNIT;
+  if (pending.length) {
+    const measures = new Map<string, readonly [number, string]>();
+    for (const record of recordsWith(clean, 'LENGTH_MEASURE_WITH_UNIT')) {
+      const m = /^\s*#(\d+)\s*=[\s\S]*LENGTH_MEASURE_WITH_UNIT\s*\(\s*(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*([^)]+)\s*\)\s*,\s*#(\d+)\s*\)/i.exec(record);
+      if (!m) continue;
+      const factor = Number(must(m[2]).trim());
+      if (Number.isFinite(factor)) measures.set(must(m[1]), [factor, must(m[3])]);
+    }
+    for (const item of pending) {
+      const meas = item.measureId ? measures.get(item.measureId) : undefined;
+      const base = meas ? byId.get(meas[1]) : undefined;
+      const unit = meas && base?.ok ? unitFromMeters(meas[0] * UNIT_METERS[base.unit.label]) : null;
+      byId.set(item.id, unit ? { ok: true, unit } : { ok: false, unsupported: "conversion length unit '" + item.name + "'" });
+    }
+  }
+  for (const record of recordsWith(clean, 'GLOBAL_UNIT_ASSIGNED_CONTEXT')) {
+    const refs = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]*)\)/.exec(record);
+    for (const ref of refs ? must(refs[1]).split(',') : []) {
+      const entry = byId.get(ref.trim().slice(1));
+      if (!entry) continue;
+      if (entry.ok) return entry.unit;
+      throw new Error('Unsupported STEP length unit: ' + entry.unsupported);
+    }
+  }
+  for (const id of order) {
+    const entry = byId.get(id);
+    if (!entry) continue;
+    if (entry.ok) return entry.unit;
+    throw new Error('Unsupported STEP length unit: ' + entry.unsupported);
+  }
+  return DEFAULT_UNIT;
 }
 
 export type BrepGroup = { readonly first: number; readonly last: number };
@@ -147,8 +229,10 @@ export function eigSym3(A: Mat3): Eigen {
     for (const [p, q] of JACOBI_PAIRS) {
       if (Math.abs(a[p][q]) < 1e-300) continue;
       const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
-      const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
-      const c = 1 / Math.sqrt(t * t + 1), s = t * c;
+      const t = Math.abs(theta) > 1e150
+        ? 0.5 / theta
+        : Math.sign(theta || 1) / (Math.abs(theta) + Math.hypot(theta, 1));
+      const c = 1 / Math.hypot(t, 1), s = t * c;
       for (const k of AXES) {
         const akp = a[k][p], akq = a[k][q];
         a[k][p] = c * akp - s * akq; a[k][q] = s * akp + c * akq;
@@ -273,7 +357,7 @@ export function fitFace(face: Face): FaceFit {
       for (const k of AXES) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
     }
   }
-  if (!pts.length) return { type: 'surface', point: vertexAt(tri, 0), rms: null, size: 0 };
+  if (!pts.length) return { type: 'surface', point: tri.length >= 3 ? vertexAt(tri, 0) : [0, 0, 0], rms: null, size: 0 };
   const size = len(sub(hi, lo));
   const tol = Math.max(1e-4 * size, 1e-7);
   const { W, c, C } = moments(pts);
@@ -432,14 +516,23 @@ function fitCircle(chain: readonly Vec3[]): CircleFit | null {
   const { c, C } = moments(pts);
   const n = eigSym3(C).vectors[0];
   const [u, v] = basis(n);
-  const p2: Pt2[] = chain.map((p) => [dot(p, u), dot(p, v)]);
+  const rel: readonly Vec3[] = chain.map((p) => sub(p, c));
+  const p2: Pt2[] = rel.map((dp) => [dot(dp, u), dot(dp, v)]);
   const circ = fitCircle2(p2);
   if (!circ) return null;
-  let ss = 0;
-  for (const p of p2) { const d = Math.hypot(p[0] - circ.cx, p[1] - circ.cy) - circ.r; ss += d * d; }
+  const tol = Math.max(1e-4 * chordRange(chain)[0], 1e-7);
+  let ss = 0, maxDz = 0;
+  for (let i = 0; i < rel.length; i++) {
+    const dp = must(rel[i]);
+    const q = must(p2[i]);
+    const d = Math.hypot(q[0] - circ.cx, q[1] - circ.cy) - circ.r;
+    const dz = dot(dp, n);
+    maxDz = Math.max(maxDz, Math.abs(dz));
+    ss += d * d + dz * dz;
+  }
   const rms = Math.sqrt(ss / p2.length);
-  if (rms > Math.max(1e-4 * chordRange(chain)[0], 1e-7)) return null;
-  const center = add(add(scale(u, circ.cx), scale(v, circ.cy)), scale(n, dot(c, n)));
+  if (rms > tol || maxDz > tol) return null;
+  const center = add(c, add(scale(u, circ.cx), scale(v, circ.cy)));
   return { type: 'circle', point: center, dir: n, radius: circ.r, rms, ends: [must(chain[0]), must(chain[chain.length - 1])] };
 }
 
