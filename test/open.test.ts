@@ -149,3 +149,38 @@ test('open resolves with its outcome, and Cancel works while the reader starts',
   expect(opener.status).toEqual({ kind: 'failed', name: 'b.step', message: 'b.step is bad' });
   expect(shown).toEqual(['waiting', 'cancelled', 'waiting', 'reading', 'reading', 'failed']);
 });
+
+test('fileOpener propagates stage updates, non-background canCancel=false, elapsed ms, and ignores idle cancel', async () => {
+  let clock = 100;
+  const statuses: OpenStatus[] = [];
+  const reader = {
+    background: false,
+    async read(_name: string, _bytes: ArrayBuffer, stage: (text: string) => void) {
+      stage('Preparing part.step');
+      clock = 142;
+      return 'ok';
+    },
+    cancel() {},
+  };
+  const opener = fileOpener(Promise.resolve(reader), {
+    show(status) { statuses.push(status); },
+    opened() {},
+  }, () => clock);
+
+  opener.cancel();
+  expect(opener.status).toEqual({ kind: 'idle' });
+  expect(statuses).toEqual([]);
+
+  const f = fixture('part.step');
+  const outcome = opener.open(f.file);
+  f.finish();
+  expect(await outcome).toBe('opened');
+  expect(opener.status).toEqual({ kind: 'opened', name: 'part.step', ms: 42 });
+  expect(statuses).toEqual([
+    { kind: 'waiting', id: 1, name: 'part.step', since: 100 },
+    { kind: 'reading', id: 1, name: 'part.step', since: 100, stage: 'Reading part.step', canCancel: true },
+    { kind: 'reading', id: 1, name: 'part.step', since: 100, stage: 'Reading part.step', canCancel: false },
+    { kind: 'reading', id: 1, name: 'part.step', since: 100, stage: 'Preparing part.step', canCancel: false },
+    { kind: 'opened', name: 'part.step', ms: 42 },
+  ]);
+});
