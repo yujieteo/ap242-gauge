@@ -76,21 +76,23 @@ function toast(text: string, kind: 'busy' | 'done' | 'error'): void {
   if (kind === 'done') toastTimer = window.setTimeout(() => { toastEl.dataset['show'] = 'false'; }, DONE_TOAST_MS);
 }
 
-function openLabel(s: OpenStatus): string {
-  return s.kind === 'waiting' ? 'Waiting for the STEP reader to open ' + s.name : s.kind === 'reading' ? s.stage : '';
-}
-
 function showOpen(s: OpenStatus): void {
   document.body.dataset['open'] = s.kind;
   window.clearInterval(openTimer);
   cancelButton.hidden = !(s.kind === 'waiting' || (s.kind === 'reading' && s.canCancel));
   if (isOpening(s)) {
-    const tick = (): void => toast(openLabel(s) + ' · ' + seconds(performance.now() - s.since), 'busy');
+    const label = s.kind === 'waiting' ? 'Waiting for the STEP reader to open ' + s.name : s.stage;
+    const tick = (): void => toast(label + ' · ' + seconds(performance.now() - s.since), 'busy');
     openTimer = window.setInterval(tick, 100);
     tick();
-  } else if (s.kind === 'opened') toast('Opened ' + s.name + ' in ' + seconds(s.ms), 'done');
-  else if (s.kind === 'failed') toast(s.message, 'error');
-  else if (s.kind === 'cancelled') toast('Cancelled', 'done');
+    return;
+  }
+  switch (s.kind) {
+    case 'opened': toast('Opened ' + s.name + ' in ' + seconds(s.ms), 'done'); return;
+    case 'failed': toast(s.message, 'error'); return;
+    case 'cancelled': toast('Cancelled', 'done'); return;
+    case 'idle': return;
+  }
 }
 
 function pageText(id: string): string {
@@ -119,7 +121,6 @@ const info = el('info', HTMLDivElement);
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
 const opener = fileOpener(readerReady, { show: showOpen, opened: setModel });
-const openFile = opener.open;
 document.body.dataset['open'] = opener.status.kind;
 
 function setModel(name: string, d: ModelData): void {
@@ -234,6 +235,15 @@ function pickAt(e: { clientX: number; clientY: number }): void {
   showPicks();
 }
 
+function appendCircleSegments(seg: number[], center: Vec3, dir: Vec3, radius: number): void {
+  const [u, v] = basis(dir);
+  for (let k = 0; k < 64; k++) {
+    const a0 = k / 64 * 2 * Math.PI, a1 = (k + 1) / 64 * 2 * Math.PI;
+    seg.push(...add(center, add(scale(u, radius * Math.cos(a0)), scale(v, radius * Math.sin(a0)))));
+    seg.push(...add(center, add(scale(u, radius * Math.cos(a1)), scale(v, radius * Math.sin(a1)))));
+  }
+}
+
 function overlayFor(m: Model, p: Pick, color: readonly [number, number, number]): Overlay[] {
   const gl = r.gl;
   const seg: number[] = [], pts: number[] = [];
@@ -244,14 +254,7 @@ function overlayFor(m: Model, p: Pick, color: readonly [number, number, number])
     const L = Math.max(size * 0.5, ('size' in f ? f.size : 0) * 0.6);
     seg.push(...add(f.point, scale(feature.dir, -L)), ...add(f.point, scale(feature.dir, L)));
   }
-  if (f.type === 'circle') {
-    const [u, v] = basis(f.dir);
-    for (let k = 0; k < 64; k++) {
-      const a0 = k / 64 * 2 * Math.PI, a1 = (k + 1) / 64 * 2 * Math.PI;
-      seg.push(...add(f.point, add(scale(u, f.radius * Math.cos(a0)), scale(v, f.radius * Math.sin(a0)))));
-      seg.push(...add(f.point, add(scale(u, f.radius * Math.cos(a1)), scale(v, f.radius * Math.sin(a1)))));
-    }
-  }
+  if (f.type === 'circle') appendCircleSegments(seg, f.point, f.dir, f.radius);
   if (f.type === 'plane') seg.push(...f.point, ...add(f.point, scale(f.normal, size * 0.25)));
   pts.push(...p.hit, ...feature.point);
   const out: Overlay[] = [];
@@ -362,36 +365,47 @@ canvas.addEventListener('pointerdown', (e) => {
     pinch = pinchState();
   }
 });
+function scheduleHover(clientX: number, clientY: number): void {
+  hoverX = clientX;
+  hoverY = clientY;
+  if (hoverQueued) return;
+  hoverQueued = true;
+  requestAnimationFrame(() => { hoverQueued = false; if (!pointers.size) hoverAt(hoverX, hoverY); });
+}
+
+function applyPinch(m: Model): boolean {
+  if (!pinch) return false;
+  const now = pinchState();
+  if (!now) return false;
+  pan(r.cam, r.scratch.frame, now.cx - pinch.cx, now.cy - pinch.cy, canvas.clientHeight);
+  const q = pointUnder(m, now.cx, now.cy);
+  zoomAbout(r.cam, q[0], q[1], q[2], pinch.span / Math.max(1, now.span));
+  pinch = now;
+  return true;
+}
+
+function applyDrag(e: PointerEvent): boolean {
+  if (!drag) return false;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < CLICK_SLOP_PX) return false;
+  drag.moved = true;
+  canvas.dataset['dragging'] = 'true';
+  if (drag.pan) pan(r.cam, r.scratch.frame, dx, dy, canvas.clientHeight);
+  else orbitAbout(r.cam, r.scratch.frame, drag.pivot[0], drag.pivot[1], drag.pivot[2], dx, dy);
+  return true;
+}
+
 canvas.addEventListener('pointermove', (e) => {
   const m = model;
   if (!m) return;
   const p = pointers.get(e.pointerId);
   if (!p) {
-    if (e.pointerType === 'touch') return;
-    hoverX = e.clientX; hoverY = e.clientY;
-    if (hoverQueued) return;
-    hoverQueued = true;
-    requestAnimationFrame(() => { hoverQueued = false; if (!pointers.size) hoverAt(hoverX, hoverY); });
+    if (e.pointerType !== 'touch') scheduleHover(e.clientX, e.clientY);
     return;
   }
   p.x = e.clientX; p.y = e.clientY;
-  if (pinch) {
-    const now = pinchState();
-    if (!now) return;
-    pan(r.cam, r.scratch.frame, now.cx - pinch.cx, now.cy - pinch.cy, canvas.clientHeight);
-    const q = pointUnder(m, now.cx, now.cy);
-    zoomAbout(r.cam, q[0], q[1], q[2], pinch.span / Math.max(1, now.span));
-    pinch = now;
-  } else if (drag) {
-    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
-    drag.x = e.clientX; drag.y = e.clientY;
-    if (!drag.moved && Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < CLICK_SLOP_PX) return;
-    drag.moved = true;
-    canvas.dataset['dragging'] = 'true';
-    if (drag.pan) pan(r.cam, r.scratch.frame, dx, dy, canvas.clientHeight);
-    else orbitAbout(r.cam, r.scratch.frame, drag.pivot[0], drag.pivot[1], drag.pivot[2], dx, dy);
-  }
-  requestDraw();
+  if (pinch ? applyPinch(m) : applyDrag(e)) requestDraw();
 });
 const endPointer = (e: PointerEvent, click: boolean): void => {
   if (!pointers.delete(e.pointerId)) return;
@@ -453,7 +467,7 @@ window.addEventListener('keydown', (e) => {
 
 const fileInput = el('file', HTMLInputElement);
 const openFrom = (file: File | undefined): void => {
-  if (file) void openFile(file);
+  if (file) void opener.open(file);
 };
 el('open', HTMLButtonElement).addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => {
@@ -486,7 +500,7 @@ declare global {
 }
 
 window.ap242gauge = {
-  openFile,
+  openFile: opener.open,
   pickAt: (x, y) => pickAt({ clientX: x, clientY: y }),
   setView(yaw, pitch) { moveCamera({ yaw, pitch }, false); },
   project(p) {
