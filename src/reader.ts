@@ -23,40 +23,54 @@ type Job = { readonly stage: (text: string) => void; readonly resolve: (d: Model
 
 export const CANCELLED = 'cancelled';
 
+type WorkerCallbacks = {
+  onStage(text: string): void;
+  onDone(data: ModelData): void;
+  onError(error: Error, fatal: boolean): void;
+};
+
+function spawnWorker(url: string, wasmBytes: Uint8Array, callbacks: WorkerCallbacks): { worker: Worker; ready: Promise<void> } {
+  const worker = new Worker(url);
+  let readyOk = false;
+  const ready = new Promise<void>((resolve, reject) => {
+    const fail = (error: Error, fatal: boolean): void => {
+      if (fatal) worker.terminate();
+      reject(error);
+      callbacks.onError(error, fatal);
+    };
+    worker.onmessage = (e: MessageEvent<FromWorker>) => {
+      const m = e.data;
+      switch (m.kind) {
+        case 'ready': readyOk = true; resolve(); return;
+        case 'stage': callbacks.onStage(m.text); return;
+        case 'done': callbacks.onDone(m.data); return;
+        case 'error': fail(new Error(m.message), !readyOk || Boolean(m.fatal)); return;
+      }
+    };
+    worker.onerror = (e) => fail(new Error(e.message || 'the reader worker failed'), true);
+  });
+  ready.catch(() => undefined);
+  const wasm = wasmBytes.slice().buffer;
+  const init: ToWorker = { kind: 'init', wasm };
+  worker.postMessage(init, [wasm]);
+  return { worker, ready };
+}
+
 function workerReader(src: Sources): Reader & { dispose(): void } {
   const url = URL.createObjectURL(new Blob([src.occt, '\n', src.worker], { type: 'text/javascript' }));
   let worker: Worker, ready: Promise<void>, job: Job | null = null, failed = false;
+  const callbacks: WorkerCallbacks = {
+    onStage(text) { job?.stage(text); },
+    onDone(data) { job?.resolve(data); job = null; },
+    onError(error, fatal) {
+      if (fatal) failed = true;
+      job?.reject(error);
+      job = null;
+    },
+  };
   const start = (): void => {
     failed = false;
-    worker = new Worker(url);
-    const w = worker;
-    ready = new Promise((resolve, reject) => {
-      let readyOk = false;
-      w.onmessage = (e: MessageEvent<FromWorker>) => {
-        const m = e.data;
-        if (m.kind === 'ready') { readyOk = true; resolve(); }
-        else if (m.kind === 'stage') job?.stage(m.text);
-        else if (m.kind === 'done') { job?.resolve(m.data); job = null; }
-        else {
-          if (!readyOk || m.fatal) { failed = true; w.terminate(); }
-          reject(new Error(m.message));
-          job?.reject(new Error(m.message));
-          job = null;
-        }
-      };
-      w.onerror = (e) => {
-        const x = new Error(e.message || 'the reader worker failed');
-        failed = true;
-        w.terminate();
-        reject(x);
-        job?.reject(x);
-        job = null;
-      };
-    });
-    ready.catch(() => undefined);
-    const wasm = src.wasm.slice().buffer;
-    const init: ToWorker = { kind: 'init', wasm };
-    w.postMessage(init, [wasm]);
+    ({ worker, ready } = spawnWorker(url, src.wasm, callbacks));
   };
   const cancel = (): void => {
     if (!job) return;

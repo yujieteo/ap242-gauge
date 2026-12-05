@@ -45,6 +45,39 @@ type OpenView<T> = {
   opened(name: string, data: T): void;
 };
 
+type OpenContext<T> = {
+  readonly readerReady: Promise<OpenReader<T>>;
+  readonly view: OpenView<T>;
+  readonly now: () => number;
+  readonly send: (event: OpenEvent) => boolean;
+  readonly isCurrent: (id: number) => boolean;
+};
+
+async function runOpenAttempt<T>(
+  ctx: OpenContext<T>,
+  id: number,
+  file: Pick<File, 'name' | 'arrayBuffer'>,
+  onReader: (reader: OpenReader<T>) => void,
+  onDone: () => void,
+): Promise<OpenOutcome> {
+  try {
+    const reader = await ctx.readerReady;
+    onReader(reader);
+    if (!ctx.send({ kind: 'reader', id })) return 'replaced';
+    const bytes = await file.arrayBuffer();
+    if (!ctx.send({ kind: 'bytes', id, canCancel: reader.background })) return 'replaced';
+    const data = await reader.read(file.name, bytes, (text) => { ctx.send({ kind: 'stage', id, text }); });
+    if (!ctx.isCurrent(id)) return 'replaced';
+    ctx.view.opened(file.name, data);
+    ctx.send({ kind: 'done', id, at: ctx.now() });
+    return 'opened';
+  } catch (error) {
+    return ctx.send({ kind: 'error', id, message: error instanceof Error ? error.message : String(error) }) ? 'failed' : 'replaced';
+  } finally {
+    onDone();
+  }
+}
+
 export function fileOpener<T>(readerReady: Promise<OpenReader<T>>, view: OpenView<T>, now: () => number = () => performance.now()) {
   let status: OpenStatus = { kind: 'idle' };
   let lastId = 0;
@@ -57,6 +90,7 @@ export function fileOpener<T>(readerReady: Promise<OpenReader<T>>, view: OpenVie
     view.show(next);
     return true;
   };
+  const ctx: OpenContext<T> = { readerReady, view, now, send, isCurrent: (id) => isOpening(status) && status.id === id };
 
   async function open(file: Pick<File, 'name' | 'arrayBuffer'>): Promise<OpenOutcome> {
     stopActive?.('replaced');
@@ -71,26 +105,8 @@ export function fileOpener<T>(readerReady: Promise<OpenReader<T>>, view: OpenVie
     };
     stopActive = stop;
     send({ kind: 'open', id, name: file.name, at: now() });
-
-    async function load(): Promise<OpenOutcome> {
-      try {
-        reader = await readerReady;
-        if (!send({ kind: 'reader', id })) return 'replaced';
-        const bytes = await file.arrayBuffer();
-        if (!send({ kind: 'bytes', id, canCancel: reader.background })) return 'replaced';
-        const data = await reader.read(file.name, bytes, (text) => { send({ kind: 'stage', id, text }); });
-        if (!isOpening(status) || status.id !== id) return 'replaced';
-        view.opened(file.name, data);
-        send({ kind: 'done', id, at: now() });
-        return 'opened';
-      } catch (error) {
-        return send({ kind: 'error', id, message: error instanceof Error ? error.message : String(error) }) ? 'failed' : 'replaced';
-      } finally {
-        if (stopActive === stop) stopActive = null;
-      }
-    }
-
-    return Promise.race([load(), stoppedEarly]);
+    const attempt = runOpenAttempt(ctx, id, file, (r) => { reader = r; }, () => { if (stopActive === stop) stopActive = null; });
+    return Promise.race([attempt, stoppedEarly]);
   }
 
   return {
