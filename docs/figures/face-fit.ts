@@ -6,7 +6,7 @@ export const figure = { width: 68, height: 36, name: 'face-fit', format: 'journa
 
 type P3 = readonly [number, number, number];
 type Projector = { (x: number, y: number, z: number): Pt; readonly view: P3 };
-type Facet = { readonly k: number; readonly m: number; readonly nrm: readonly [number, number, number]; readonly q: Pt[]; readonly vis: number };
+type Facet = { readonly nrm: readonly [number, number, number]; readonly q: Pt[]; readonly vis: number };
 
 export default function draw(F: Figure, L: Layout): void {
   const { line, text } = E.useEmil(F, L, 'web');
@@ -60,7 +60,7 @@ export default function draw(F: Figure, L: Layout): void {
     for (let k = 0; k < N; k++) {
       const m = (th(k) + th(k + 1)) / 2, nrm = [0, Math.cos(m), Math.sin(m)] as const;
       const q = [pt(0, k), pt(Lc, k), pt(Lc, k + 1), pt(0, k + 1)].map((v) => P(...v));
-      facets.push({ k, m, nrm, q, vis: dot3(nrm, P.view) });
+      facets.push({ nrm, q, vis: dot3(nrm, P.view) });
     }
     const back = facets.filter((f) => f.vis <= 0), front = facets.filter((f) => f.vis > 0);
     for (const f of back) poly(b, f.q, { fill: G[200], stroke: G[800], width: line.thin, join: 'round' });
