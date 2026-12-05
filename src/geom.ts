@@ -358,10 +358,57 @@ const CYLINDER_REFINE_STEP = 0.02;
 
 const emptyBounds = (): { lo: Row; hi: Row } => ({ lo: [Infinity, Infinity, Infinity], hi: [-Infinity, -Infinity, -Infinity] });
 
+function orientPlaneNormal(tri: Float64Array, nt: number, normal: Vec3): Vec3 {
+  let alignment = 0;
+  for (let t = 0; t < nt; t++) {
+    const a = vertexAt(tri, t * 3);
+    const faceNormal = cross(sub(vertexAt(tri, t * 3 + 1), a), sub(vertexAt(tri, t * 3 + 2), a));
+    alignment += dot(faceNormal, normal);
+  }
+  return alignment < 0 ? scale(normal, -1) : normal;
+}
+
+function tryCylinderAxis(pts: readonly Pt4[], totalWeight: number, xs: Float64Array, ys: Float64Array, axis: Vec3): AxisTry | null {
+  const [u, v] = basis(axis);
+  pts.forEach((p, i) => { xs[i] = dot(p, u); ys[i] = dot(p, v); });
+  const circ = fitCircleXY(xs, ys, pts.length);
+  if (!circ) return null;
+  let ss = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const d = Math.hypot(at(xs, i) - circ.cx, at(ys, i) - circ.cy) - circ.r;
+    ss += must(pts[i])[3] * d * d;
+  }
+  return { axis, u, v, circ, rms: Math.sqrt(ss / totalWeight) };
+}
+
+function refineCylinderAxis(initial: AxisTry, size: number, tryAxis: (axis: Vec3) => AxisTry | null): AxisTry {
+  let best = initial;
+  for (let step = CYLINDER_REFINE_STEP, tries = 0; step > 1e-13 && best.rms > 1e-13 * size && tries < 400; tries++) {
+    const from: AxisTry = best;
+    for (const side of [from.u, scale(from.u, -1), from.v, scale(from.v, -1)]) {
+      const next = tryAxis(norm(add(from.axis, scale(side, step))));
+      if (next && next.rms < best.rms) best = next;
+    }
+    if (best === from) step /= 2;
+  }
+  return best;
+}
+
+function fitCylinder(pts: readonly Pt4[], totalWeight: number, centroid: Vec3, normalCov: Mat3, size: number, tol: number): CylinderFit | null {
+  const xs = new Float64Array(pts.length), ys = new Float64Array(pts.length);
+  const tryAxis = (axis: Vec3): AxisTry | null => tryCylinderAxis(pts, totalWeight, xs, ys, axis);
+  let best = tryAxis(eigSym3(normalCov).vectors[0]);
+  if (!best) return null;
+  if (best.rms <= CYLINDER_REFINE_GATE * size) best = refineCylinderAxis(best, size, tryAxis);
+  if (best.rms > tol) return null;
+  const onAxis = add(add(scale(best.u, best.circ.cx), scale(best.v, best.circ.cy)), scale(best.axis, dot(centroid, best.axis)));
+  return { type: 'cylinder', point: onAxis, dir: best.axis, radius: best.circ.r, rms: best.rms, size };
+}
+
 export function fitFace(face: Face): FaceFit {
   const tri = face.tri, nt = tri.length / 9;
   const pts: Pt4[] = [];
-  const N = zeroRows();
+  const normalCov = zeroRows();
   const { lo, hi } = emptyBounds();
   for (let t = 0; t < nt; t++) {
     const a = vertexAt(tri, t * 3), b = vertexAt(tri, t * 3 + 1), c = vertexAt(tri, t * 3 + 2);
@@ -369,7 +416,7 @@ export function fitFace(face: Face): FaceFit {
     const area = len(nrm) / 2;
     if (!(area > 0)) continue;
     const n = scale(nrm, 0.5 / area);
-    for (const i of AXES) for (const j of AXES) N[i][j] += area * n[i] * n[j];
+    for (const i of AXES) for (const j of AXES) normalCov[i][j] += area * n[i] * n[j];
     for (const p of [a, b, c]) {
       pts.push([p[0], p[1], p[2], area / 3]);
       for (const k of AXES) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
@@ -381,47 +428,10 @@ export function fitFace(face: Face): FaceFit {
   const { W, c, C } = moments(pts);
 
   const e = eigSym3(C);
-  const pn = e.vectors[0];
   const planeRms = Math.sqrt(Math.max(e.values[0], 0) / W);
-  if (planeRms <= tol) {
-    let s = 0;
-    for (let t = 0; t < nt; t++) {
-      const a = vertexAt(tri, t * 3);
-      const nrm = cross(sub(vertexAt(tri, t * 3 + 1), a), sub(vertexAt(tri, t * 3 + 2), a));
-      s += dot(nrm, pn);
-    }
-    return { type: 'plane', point: c, normal: s < 0 ? scale(pn, -1) : pn, rms: planeRms, size };
-  }
+  if (planeRms <= tol) return { type: 'plane', point: c, normal: orientPlaneNormal(tri, nt, e.vectors[0]), rms: planeRms, size };
 
-  const xs = new Float64Array(pts.length), ys = new Float64Array(pts.length);
-  const across = (axis: Vec3): AxisTry | null => {
-    const [u, v] = basis(axis);
-    pts.forEach((p, i) => { xs[i] = dot(p, u); ys[i] = dot(p, v); });
-    const circ = fitCircleXY(xs, ys, pts.length);
-    if (!circ) return null;
-    let ss = 0;
-    for (let i = 0; i < pts.length; i++) {
-      const d = Math.hypot(at(xs, i) - circ.cx, at(ys, i) - circ.cy) - circ.r;
-      ss += must(pts[i])[3] * d * d;
-    }
-    return { axis, u, v, circ, rms: Math.sqrt(ss / W) };
-  };
-  let best = across(eigSym3(N).vectors[0]);
-  if (best && best.rms <= CYLINDER_REFINE_GATE * size) {
-    for (let step = CYLINDER_REFINE_STEP, tries = 0; step > 1e-13 && best.rms > 1e-13 * size && tries < 400; tries++) {
-      const from: AxisTry = best;
-      for (const side of [from.u, scale(from.u, -1), from.v, scale(from.v, -1)]) {
-        const next = across(norm(add(from.axis, scale(side, step))));
-        if (next && next.rms < best.rms) best = next;
-      }
-      if (best === from) step /= 2;
-    }
-  }
-  if (best && best.rms <= tol) {
-    const onAxis = add(add(scale(best.u, best.circ.cx), scale(best.v, best.circ.cy)), scale(best.axis, dot(c, best.axis)));
-    return { type: 'cylinder', point: onAxis, dir: best.axis, radius: best.circ.r, rms: best.rms, size };
-  }
-  return { type: 'surface', point: c, rms: null, size };
+  return fitCylinder(pts, W, c, normalCov, size, tol) ?? { type: 'surface', point: c, rms: null, size };
 }
 
 const EDGE_CHAIN_TURN_DEG = 40;
@@ -579,54 +589,72 @@ function fitEdgeChain(chain: readonly Vec3[], closed: boolean): EdgeFit {
   return { type: 'polyline', point: must(chain[Math.floor(chain.length / 2)]), ends: [must(chain[0]), must(chain[chain.length - 1])], rms: null };
 }
 
-function fitEdgeRun(chain: readonly Vec3[], closed: boolean, s: number): EdgeFit | null {
-  const n = chain.length;
-  const P = (i: number): Vec3 => must(chain[((i % n) + n) % n]);
-  const run = (a: number, b: number): Vec3[] => {
-    const out: Vec3[] = [];
-    for (let i = a; i <= b; i++) out.push(P(i));
-    return out;
-  };
-  const turn = (i: number): number | null => {
-    if (!closed && (i <= 0 || i >= n - 1)) return null;
-    const d = dot(norm(sub(P(i), P(i - 1))), norm(sub(P(i + 1), P(i))));
-    const t = Math.acos(Math.max(-1, Math.min(1, d))) * DEG;
-    return t > EDGE_CHAIN_TURN_DEG ? null : t;
-  };
-  const grow = (a: number, b: number, leftFirst: boolean, ok: (a: number, b: number, added: number) => boolean): [number, number] => {
-    for (const left of [leftFirst, !leftFirst]) {
-      for (;;) {
-        if (b - a >= n - 1 || turn(left ? a : b) === null) break;
-        if (!ok(left ? a - 1 : a, left ? b : b + 1, left ? a : b)) break;
-        if (left) a--; else b++;
-      }
+const chainVertex = (chain: readonly Vec3[], index: number): Vec3 =>
+  must(chain[((index % chain.length) + chain.length) % chain.length]);
+
+function chainSlice(chain: readonly Vec3[], start: number, end: number): Vec3[] {
+  const out: Vec3[] = [];
+  for (let i = start; i <= end; i++) out.push(chainVertex(chain, i));
+  return out;
+}
+
+function chainTurnDeg(chain: readonly Vec3[], closed: boolean, index: number): number | null {
+  if (!closed && (index <= 0 || index >= chain.length - 1)) return null;
+  const d = dot(norm(sub(chainVertex(chain, index), chainVertex(chain, index - 1))), norm(sub(chainVertex(chain, index + 1), chainVertex(chain, index))));
+  const angle = Math.acos(Math.max(-1, Math.min(1, d))) * DEG;
+  return angle > EDGE_CHAIN_TURN_DEG ? null : angle;
+}
+
+function growEdgeRun(
+  chain: readonly Vec3[],
+  closed: boolean,
+  start: number,
+  end: number,
+  leftFirst: boolean,
+  accept: (a: number, b: number, joint: number) => boolean,
+): [number, number] {
+  let a = start, b = end;
+  for (const growLeft of [leftFirst, !leftFirst]) {
+    for (;;) {
+      const joint = growLeft ? a : b;
+      if (b - a >= chain.length - 1 || chainTurnDeg(chain, closed, joint) === null) break;
+      if (!accept(growLeft ? a - 1 : a, growLeft ? b : b + 1, joint)) break;
+      if (growLeft) a--; else b++;
     }
-    return [a, b];
-  };
-  const straight = grow(s, s + 1, true, (_a, _b, joint) => (turn(joint) ?? Infinity) <= EDGE_STRAIGHT_TURN_DEG);
+  }
+  return [a, b];
+}
+
+function hasSharperTurnPastEnd(chain: readonly Vec3[], closed: boolean, start: number, end: number): boolean {
+  let maxInnerTurn = 0;
+  for (let i = start + 1; i < end; i++) maxInnerTurn = Math.max(maxInnerTurn, chainTurnDeg(chain, closed, i) ?? Infinity);
+  return [chainTurnDeg(chain, closed, start), chainTurnDeg(chain, closed, end)].some((t) => t !== null && maxInnerTurn <= FACET_TURN_RATIO * t);
+}
+
+function isCurveFacet(chain: readonly Vec3[], closed: boolean, seedLength: number, joint: number, step: number): boolean {
+  const t0 = chainTurnDeg(chain, closed, joint), t1 = chainTurnDeg(chain, closed, joint + step);
+  if (t0 === null || t1 === null || t0 <= FACET_TURN_RATIO * t1 || t1 <= FACET_TURN_RATIO * t0) return false;
+  const neighborLength = len(sub(chainVertex(chain, joint + step), chainVertex(chain, joint)));
+  return neighborLength <= FACET_LENGTH_RATIO * seedLength && seedLength <= FACET_LENGTH_RATIO * neighborLength;
+}
+
+function fitEdgeRun(chain: readonly Vec3[], closed: boolean, seedIndex: number): EdgeFit | null {
+  const straight = growEdgeRun(chain, closed, seedIndex, seedIndex + 1, true, (_a, _b, joint) => (chainTurnDeg(chain, closed, joint) ?? Infinity) <= EDGE_STRAIGHT_TURN_DEG);
   if (straight[1] - straight[0] >= 2) {
-    const line = fitLine(run(straight[0], straight[1]));
+    const line = fitLine(chainSlice(chain, straight[0], straight[1]));
     if (line) return line;
   }
-  const onCircle = (a: number, b: number): boolean => fitCircle(run(a, b)) !== null;
-  const arcL = grow(s, s + 1, true, onCircle), arcR = grow(s, s + 1, false, onCircle);
-  const arc = arcL[1] - arcL[0] >= arcR[1] - arcR[0] ? arcL : arcR;
-  const arcPoints = run(arc[0], arc[1]);
-  const sharperPastEnd = (): boolean => {
-    let inner = 0;
-    for (let i = arc[0] + 1; i < arc[1]; i++) inner = Math.max(inner, turn(i) ?? Infinity);
-    return [turn(arc[0]), turn(arc[1])].some((t) => t !== null && inner <= FACET_TURN_RATIO * t);
-  };
-  if (looksLikeArc(arcPoints, ARC_MIN_POINTS) && (arcPoints.length >= ARC_FREE_POINTS || !sharperPastEnd())) return fitCircle(arcPoints);
-  const seedLength = len(sub(P(s + 1), P(s)));
-  const facetOf = (joint: number, step: number): boolean => {
-    const t0 = turn(joint), t1 = turn(joint + step);
-    if (t0 === null || t1 === null || t0 <= FACET_TURN_RATIO * t1 || t1 <= FACET_TURN_RATIO * t0) return false;
-    const l = len(sub(P(joint + step), P(joint)));
-    return l <= FACET_LENGTH_RATIO * seedLength && seedLength <= FACET_LENGTH_RATIO * l;
-  };
-  if (facetOf(s, -1) || facetOf(s + 1, 1)) return null;
-  return fitLine(run(s, s + 1));
+  const onCircle = (a: number, b: number): boolean => fitCircle(chainSlice(chain, a, b)) !== null;
+  const arcLeft = growEdgeRun(chain, closed, seedIndex, seedIndex + 1, true, onCircle);
+  const arcRight = growEdgeRun(chain, closed, seedIndex, seedIndex + 1, false, onCircle);
+  const arc = arcLeft[1] - arcLeft[0] >= arcRight[1] - arcRight[0] ? arcLeft : arcRight;
+  const arcPoints = chainSlice(chain, arc[0], arc[1]);
+  if (looksLikeArc(arcPoints, ARC_MIN_POINTS) && (arcPoints.length >= ARC_FREE_POINTS || !hasSharperTurnPastEnd(chain, closed, arc[0], arc[1]))) {
+    return fitCircle(arcPoints);
+  }
+  const seedLength = len(sub(chainVertex(chain, seedIndex + 1), chainVertex(chain, seedIndex)));
+  if (isCurveFacet(chain, closed, seedLength, seedIndex, -1) || isCurveFacet(chain, closed, seedLength, seedIndex + 1, 1)) return null;
+  return fitLine(chainSlice(chain, seedIndex, seedIndex + 1));
 }
 
 type PlaneFeature = { readonly kind: 'plane'; readonly point: Vec3; readonly normal: Vec3 };
