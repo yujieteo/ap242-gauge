@@ -77,30 +77,29 @@ type ParsedUnit =
 
 type PendingConversion = { readonly id: string; readonly name: string; readonly measureId: string | null };
 
+function skipStepString(text: string, openQuote: number): number {
+  let i = openQuote + 1;
+  while (i < text.length) {
+    if (text[i] !== "'") { i++; continue; }
+    if (text[i + 1] === "'") { i += 2; continue; }
+    return i + 1;
+  }
+  return i;
+}
+
 function stripStepComments(text: string): string {
   let out = '';
   let i = 0;
   let start = 0;
   const n = text.length;
   while (i < n) {
-    const ch = text[i];
-    if (ch === "'") {
-      i++;
-      while (i < n) {
-        if (text[i] === "'") {
-          if (text[i + 1] === "'") i += 2;
-          else { i++; break; }
-        } else i++;
-      }
-    } else if (ch === '/' && text[i + 1] === '*') {
-      out += text.slice(start, i) + ' ';
-      const end = text.indexOf('*/', i + 2);
-      if (end < 0) return out;
-      i = end + 2;
-      start = i;
-    } else {
-      i++;
-    }
+    if (text[i] === "'") { i = skipStepString(text, i); continue; }
+    if (text[i] !== '/' || text[i + 1] !== '*') { i++; continue; }
+    out += text.slice(start, i) + ' ';
+    const end = text.indexOf('*/', i + 2);
+    if (end < 0) return out;
+    i = end + 2;
+    start = i;
   }
   return start === 0 ? text : out + text.slice(start);
 }
@@ -116,8 +115,16 @@ function recordsWith(text: string, word: string): string[] {
   return out;
 }
 
-export function parseStepLengthUnit(text: string): LengthUnit {
-  const clean = stripStepComments(text);
+function unwrapParsedUnit(entry: ParsedUnit): LengthUnit {
+  if (entry.ok) return entry.unit;
+  throw new Error('Unsupported STEP length unit: ' + entry.unsupported);
+}
+
+function collectStepLengthUnits(clean: string): {
+  readonly byId: Map<string, ParsedUnit>;
+  readonly pending: PendingConversion[];
+  readonly order: string[];
+} {
   const byId = new Map<string, ParsedUnit>();
   const pending: PendingConversion[] = [];
   const order: string[] = [];
@@ -136,42 +143,53 @@ export function parseStepLengthUnit(text: string): LengthUnit {
       continue;
     }
     const si = /SI_UNIT\s*\(\s*([^,]*),\s*\.METRE\.\s*\)/i.exec(body);
-    if (si) {
-      const prefix = must(si[1]).trim();
-      const unit = unitFromSiPrefix(prefix);
-      order.push(id);
-      byId.set(id, unit ? { ok: true, unit } : { ok: false, unsupported: 'SI length unit ' + prefix + ' .METRE.' });
-    }
+    if (!si) continue;
+    const prefix = must(si[1]).trim();
+    const unit = unitFromSiPrefix(prefix);
+    order.push(id);
+    byId.set(id, unit ? { ok: true, unit } : { ok: false, unsupported: 'SI length unit ' + prefix + ' .METRE.' });
   }
-  if (pending.length) {
-    const measures = new Map<string, readonly [number, string]>();
-    for (const record of recordsWith(clean, 'LENGTH_MEASURE_WITH_UNIT')) {
-      const m = /^\s*#(\d+)\s*=[\s\S]*LENGTH_MEASURE_WITH_UNIT\s*\(\s*(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*([^)]+)\s*\)\s*,\s*#(\d+)\s*\)/i.exec(record);
-      if (!m) continue;
-      const factor = Number(must(m[2]).trim());
-      if (Number.isFinite(factor)) measures.set(must(m[1]), [factor, must(m[3])]);
-    }
-    for (const item of pending) {
-      const meas = item.measureId ? measures.get(item.measureId) : undefined;
-      const base = meas ? byId.get(meas[1]) : undefined;
-      const unit = meas && base?.ok ? unitFromMeters(meas[0] * UNIT_METERS[base.unit.label]) : null;
-      byId.set(item.id, unit ? { ok: true, unit } : { ok: false, unsupported: "conversion length unit '" + item.name + "'" });
-    }
+  return { byId, pending, order };
+}
+
+function resolvePendingConversions(clean: string, byId: Map<string, ParsedUnit>, pending: readonly PendingConversion[]): void {
+  if (!pending.length) return;
+  const measures = new Map<string, readonly [number, string]>();
+  for (const record of recordsWith(clean, 'LENGTH_MEASURE_WITH_UNIT')) {
+    const m = /^\s*#(\d+)\s*=[\s\S]*LENGTH_MEASURE_WITH_UNIT\s*\(\s*(?:POSITIVE_)?LENGTH_MEASURE\s*\(\s*([^)]+)\s*\)\s*,\s*#(\d+)\s*\)/i.exec(record);
+    if (!m) continue;
+    const factor = Number(must(m[2]).trim());
+    if (Number.isFinite(factor)) measures.set(must(m[1]), [factor, must(m[3])]);
   }
+  for (const item of pending) {
+    const meas = item.measureId ? measures.get(item.measureId) : undefined;
+    const base = meas ? byId.get(meas[1]) : undefined;
+    const unit = meas && base?.ok ? unitFromMeters(meas[0] * UNIT_METERS[base.unit.label]) : null;
+    byId.set(item.id, unit ? { ok: true, unit } : { ok: false, unsupported: "conversion length unit '" + item.name + "'" });
+  }
+}
+
+function contextUnit(clean: string, byId: ReadonlyMap<string, ParsedUnit>): LengthUnit | null {
   for (const record of recordsWith(clean, 'GLOBAL_UNIT_ASSIGNED_CONTEXT')) {
     const refs = /GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]*)\)/.exec(record);
-    for (const ref of refs ? must(refs[1]).split(',') : []) {
+    if (!refs) continue;
+    for (const ref of must(refs[1]).split(',')) {
       const entry = byId.get(ref.trim().slice(1));
-      if (!entry) continue;
-      if (entry.ok) return entry.unit;
-      throw new Error('Unsupported STEP length unit: ' + entry.unsupported);
+      if (entry) return unwrapParsedUnit(entry);
     }
   }
+  return null;
+}
+
+export function parseStepLengthUnit(text: string): LengthUnit {
+  const clean = stripStepComments(text);
+  const { byId, pending, order } = collectStepLengthUnits(clean);
+  resolvePendingConversions(clean, byId, pending);
+  const assigned = contextUnit(clean, byId);
+  if (assigned) return assigned;
   for (const id of order) {
     const entry = byId.get(id);
-    if (!entry) continue;
-    if (entry.ok) return entry.unit;
-    throw new Error('Unsupported STEP length unit: ' + entry.unsupported);
+    if (entry) return unwrapParsedUnit(entry);
   }
   return DEFAULT_UNIT;
 }
